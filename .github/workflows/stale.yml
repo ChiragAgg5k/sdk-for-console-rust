@@ -1,9 +1,0 @@
-name: Mark stale issues
-
-on:
-  schedule:
-    - cron: "0 0 * * *"  # Midnight Runtime
-
-jobs:
-  stale:
-    uses: appwrite/.github/.github/workflows/stale.yml@64fd49cd3f28d624d3908b4093b238e9a1023f58 # main

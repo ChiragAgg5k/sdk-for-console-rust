@@ -1,12 +1,13 @@
 [package]
-name = "appwrite-console"
+name = "appwrite-console-unofficial"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-authors = ["appwrite"]
-description = "Appwrite SDK for Rust"
-documentation = "https://docs.rs/appwrite-console"
-repository = "https://github.com/appwrite/sdk-for-console-rust"
+authors = ["ChiragAgg5k"]
+description = "Unofficial Rust client for the Appwrite Console API, generated from the 2.8.x specification"
+include = ["src/**", "README.md", "LICENSE", "CHANGELOG.md"]
+documentation = "https://docs.rs/appwrite-console-unofficial"
+repository = "https://github.com/ChiragAgg5k/sdk-for-console-rust"
 license = "BSD-3-Clause"
 keywords = ["appwrite", "sdk", "api", "backend", "baas"]
 categories = ["api-bindings", "web-programming"]
