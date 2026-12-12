@@ -10,11 +10,11 @@ Appwrite is an open-source backend as a service server that abstracts and simpli
 
 ## Installation
 
-Add this to your `Cargo.toml`:
+Install [appwrite-console-unofficial](https://crates.io/crates/appwrite-console-unofficial) by adding these dependencies to `Cargo.toml`.
 
 ```toml
 [dependencies]
-appwrite-console = { package = "appwrite-console-unofficial", git = "https://github.com/ChiragAgg5k/sdk-for-console-rust", rev = "81a3067a104fa51eefad8845616fb63880a9823b" }
+appwrite-console = { package = "appwrite-console-unofficial", version = "0.1.0" }
 tokio = { version = "1.48", features = ["full"] }
 ```
 
