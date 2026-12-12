@@ -1,0 +1,56 @@
+pub struct UsageGaugeMetric;
+
+#[allow(non_upper_case_globals)]
+impl UsageGaugeMetric {
+    pub const AnalyticsProperties: &'static str = "analytics.properties";
+    pub const Sandboxes: &'static str = "sandboxes";
+    pub const SandboxesStorage: &'static str = "sandboxes.storage";
+    pub const Teams: &'static str = "teams";
+    pub const Users: &'static str = "users";
+    pub const Messages: &'static str = "messages";
+    pub const Sessions: &'static str = "sessions";
+    pub const Databases: &'static str = "databases";
+    pub const Collections: &'static str = "collections";
+    pub const Documents: &'static str = "documents";
+    pub const DatabasesStorage: &'static str = "databases.storage";
+    pub const DocumentsdbDatabases: &'static str = "documentsdb.databases";
+    pub const DocumentsdbCollections: &'static str = "documentsdb.collections";
+    pub const DocumentsdbDocuments: &'static str = "documentsdb.documents";
+    pub const DocumentsdbDatabasesStorage: &'static str = "documentsdb.databases.storage";
+    pub const VectorsdbDatabases: &'static str = "vectorsdb.databases";
+    pub const VectorsdbCollections: &'static str = "vectorsdb.collections";
+    pub const VectorsdbDocuments: &'static str = "vectorsdb.documents";
+    pub const VectorsdbDatabasesStorage: &'static str = "vectorsdb.databases.storage";
+    pub const Buckets: &'static str = "buckets";
+    pub const Files: &'static str = "files";
+    pub const FilesStorage: &'static str = "files.storage";
+    pub const Sites: &'static str = "sites";
+    pub const Functions: &'static str = "functions";
+    pub const Deployments: &'static str = "deployments";
+    pub const DeploymentsStorage: &'static str = "deployments.storage";
+    pub const Builds: &'static str = "builds";
+    pub const BuildsStorage: &'static str = "builds.storage";
+    pub const UsersMau: &'static str = "users.mau";
+    pub const UsersDau: &'static str = "users.dau";
+    pub const UsersWau: &'static str = "users.wau";
+    pub const Webhooks: &'static str = "webhooks";
+    pub const Platforms: &'static str = "platforms";
+    pub const Providers: &'static str = "providers";
+    pub const Topics: &'static str = "topics";
+    pub const Targets: &'static str = "targets";
+    pub const Keys: &'static str = "keys";
+    pub const Domains: &'static str = "domains";
+    pub const RealtimeConnections: &'static str = "realtime.connections";
+    pub const BackupsPolicies: &'static str = "backups.policies";
+    pub const BackupsStorage: &'static str = "backups.storage";
+    pub const DedicatedDatabasesStorage: &'static str = "dedicatedDatabases.storage";
+    pub const DedicatedDatabasesConnections: &'static str = "dedicatedDatabases.connections";
+    pub const DedicatedDatabasesCpu: &'static str = "dedicatedDatabases.cpu";
+    pub const DedicatedDatabasesMemory: &'static str = "dedicatedDatabases.memory";
+    pub const DedicatedDatabasesQps: &'static str = "dedicatedDatabases.qps";
+    pub const DedicatedDatabasesIopsRead: &'static str = "dedicatedDatabases.iopsRead";
+    pub const DedicatedDatabasesIopsWrite: &'static str = "dedicatedDatabases.iopsWrite";
+    pub const Apps: &'static str = "apps";
+    pub const AppsUsers: &'static str = "apps.users";
+    pub const AppsInstallations: &'static str = "apps.installations";
+}

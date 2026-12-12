@@ -1,0 +1,27 @@
+```rust
+use appwrite_console::Client;
+use appwrite_console::services::DocumentsDB;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::new();
+    client.set_endpoint("https://<REGION>.cloud.appwrite.io/v1"); // Your API Endpoint
+    client.set_project("<YOUR_PROJECT_ID>"); // Your project ID
+
+    let documents_db = DocumentsDB::new(&client);
+
+    let result = documents_db.increment_document_attribute(
+        "<DATABASE_ID>",
+        "<COLLECTION_ID>",
+        "<DOCUMENT_ID>",
+        "<ATTRIBUTE>",
+        Some(1), // optional
+        Some(100), // optional
+        Some("<TRANSACTION_ID>") // optional
+    ).await?;
+
+    let _ = result;
+
+    Ok(())
+}
+```

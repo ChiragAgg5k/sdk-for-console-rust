@@ -1,0 +1,1653 @@
+//! HTTP client for Appwrite API
+
+use crate::error::AppwriteError;
+use crate::error::Result;
+use crate::input_file::InputFile;
+use arc_swap::ArcSwap;
+use reqwest::{header::HeaderMap, multipart, Client as HttpClient, Method, Response};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinSet;
+use url::Url;
+
+/// Default request timeout in seconds
+const DEFAULT_TIMEOUT: u64 = 10;
+
+/// Default chunk size for file uploads (5MB)
+const DEFAULT_CHUNK_SIZE: usize = 5 * 1024 * 1024;
+
+/// Upload progress information
+#[derive(Debug, Clone, Copy)]
+pub struct UploadProgress {
+    /// Number of bytes uploaded so far
+    pub bytes_uploaded: u64,
+    /// Total number of bytes to upload
+    pub total_bytes: u64,
+    /// Number of chunks uploaded so far
+    pub chunks_uploaded: u64,
+    /// Total number of chunks
+    pub total_chunks: u64,
+}
+
+impl UploadProgress {
+    /// Get the upload progress as a percentage (0.0 to 100.0)
+    pub fn percentage(&self) -> f64 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        (self.bytes_uploaded as f64 / self.total_bytes as f64) * 100.0
+    }
+}
+
+/// Options for file upload operations
+pub struct UploadOptions<F> {
+    pub upload_id: Option<String>,
+    pub on_progress: Option<F>,
+    pub max_concurrency: Option<usize>,
+}
+
+impl<F> Default for UploadOptions<F> {
+    fn default() -> Self {
+        Self {
+            upload_id: None,
+            on_progress: None,
+            max_concurrency: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResponseFormat {
+    Json,
+    Text,
+}
+
+/// Appwrite client for making API requests
+#[derive(Debug, Clone)]
+pub struct Client {
+    state: Arc<ArcSwap<ClientState>>,
+}
+
+#[derive(Debug, Clone)]
+struct ClientState {
+    config: Config,
+    http: HttpClient,
+    http_no_redirect: HttpClient,
+}
+
+#[derive(Debug, Clone)]
+struct Config {
+    endpoint: String,
+    headers: HeaderMap,
+    self_signed: bool,
+    chunk_size: usize,
+    timeout_secs: u64,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Client {
+    /// Create a new Appwrite client
+    pub fn new() -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Appwrite-Response-Format", "2.8.0".parse().unwrap());
+        headers.insert(
+            "user-agent",
+            format!(
+                "AppwriteRustSDK/0.1.0 ({}; {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers.insert("x-sdk-name", "Console Rust".parse().unwrap());
+        headers.insert("x-sdk-platform", "console".parse().unwrap());
+        headers.insert("x-sdk-language", "rust".parse().unwrap());
+        headers.insert("x-sdk-version", "0.1.0".parse().unwrap());
+
+        let config = Config {
+            endpoint: "https://cloud.appwrite.io/v1".to_string(),
+            headers,
+            self_signed: false,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            timeout_secs: DEFAULT_TIMEOUT,
+        };
+
+        let http = Self::build_http_client(&config);
+        let http_no_redirect = Self::build_http_client_no_redirect(&config);
+
+        let state = ClientState {
+            config,
+            http,
+            http_no_redirect,
+        };
+
+        Self {
+            state: Arc::new(ArcSwap::from_pointee(state)),
+        }
+    }
+
+    /// Calls follow no redirects: one would carry the API key to wherever it points.
+    fn build_http_client(config: &Config) -> HttpClient {
+        let mut builder = HttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(config.timeout_secs));
+
+        if config.self_signed {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        builder.build().expect("Failed to create HTTP client")
+    }
+
+    fn build_http_client_no_redirect(config: &Config) -> HttpClient {
+        let mut builder = HttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(config.timeout_secs));
+
+        if config.self_signed {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        builder
+            .build()
+            .expect("Failed to create no-redirect HTTP client")
+    }
+
+    /// Set the API endpoint
+    pub fn set_endpoint<S: Into<String>>(&self, endpoint: S) -> Self {
+        let endpoint = endpoint.into();
+        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+            panic!(
+                "Invalid endpoint URL: {}. Endpoint must start with http:// or https://",
+                endpoint
+            );
+        }
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.endpoint = endpoint.clone();
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Project
+    ///
+    /// Your project ID
+    pub fn set_project<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-project", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Key
+    ///
+    /// Your secret API key
+    pub fn set_key<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-key", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Organization
+    ///
+    /// Your organization ID
+    pub fn set_organization<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-organization", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set JWT
+    ///
+    /// Your secret JSON Web Token
+    pub fn set_jwt<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-jwt", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Bearer
+    ///
+    /// The OAuth access token to authenticate with
+    pub fn set_bearer<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.headers.insert(
+                "authorization",
+                format!("Bearer {}", value).parse().unwrap(),
+            );
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Locale
+    pub fn set_locale<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-locale", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Environment
+    ///
+    /// The ID of the project environment to act in, alongside the project ID. Used with Appwrite Cloud projects that have environments.
+    pub fn set_environment<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-environment", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Mode
+    pub fn set_mode<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-mode", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Cookie
+    ///
+    /// The user cookie to authenticate with. Used by SDKs that forward an incoming Cookie header in server-side runtimes.
+    pub fn set_cookie<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("cookie", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Session
+    ///
+    /// The user session to authenticate with
+    pub fn set_session<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-session", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set ImpersonateUserId
+    ///
+    /// Impersonate a user by ID
+    pub fn set_impersonate_user_id<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.headers.insert(
+                "x-appwrite-impersonate-user-id",
+                value.clone().parse().unwrap(),
+            );
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set ImpersonateUserEmail
+    ///
+    /// Impersonate a user by email
+    pub fn set_impersonate_user_email<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.headers.insert(
+                "x-appwrite-impersonate-user-email",
+                value.clone().parse().unwrap(),
+            );
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set ImpersonateUserPhone
+    ///
+    /// Impersonate a user by phone
+    pub fn set_impersonate_user_phone<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.headers.insert(
+                "x-appwrite-impersonate-user-phone",
+                value.clone().parse().unwrap(),
+            );
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Platform
+    ///
+    /// The platform type (Appwrite or Imagine)
+    pub fn set_platform<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config
+                .headers
+                .insert("x-appwrite-platform", value.clone().parse().unwrap());
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set Fingerprint
+    ///
+    /// A token the Console generates in the browser to prove a request comes from it
+    pub fn set_fingerprint<S: Into<String>>(&self, value: S) -> Self {
+        let value = value.into();
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.headers.insert(
+                "x-appwrite-console-fingerprint",
+                value.clone().parse().unwrap(),
+            );
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Enable or disable self-signed certificates
+    pub fn set_self_signed(&self, self_signed: bool) -> Self {
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            if next.config.self_signed != self_signed {
+                next.config.self_signed = self_signed;
+                next.http = Self::build_http_client(&next.config);
+                next.http_no_redirect = Self::build_http_client_no_redirect(&next.config);
+            }
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set chunk size for file uploads (minimum 1 byte)
+    pub fn set_chunk_size(&self, chunk_size: usize) -> Self {
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            next.config.chunk_size = chunk_size.max(1);
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Set request timeout in seconds
+    pub fn set_timeout(&self, timeout_secs: u64) -> Self {
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            if next.config.timeout_secs != timeout_secs {
+                next.config.timeout_secs = timeout_secs;
+                next.http = Self::build_http_client(&next.config);
+                next.http_no_redirect = Self::build_http_client_no_redirect(&next.config);
+            }
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Add a custom header
+    pub fn add_header<K: AsRef<str>, V: AsRef<str>>(&self, key: K, value: V) -> Self {
+        use reqwest::header::{HeaderName, HeaderValue};
+
+        let key = key.as_ref().to_string();
+        let value = value.as_ref().to_string();
+
+        self.state.rcu(|state| {
+            let mut next = (**state).clone();
+            if let (Ok(header_name), Ok(header_value)) =
+                (key.parse::<HeaderName>(), value.parse::<HeaderValue>())
+            {
+                next.config.headers.insert(header_name, header_value);
+            }
+            Arc::new(next)
+        });
+        self.clone()
+    }
+
+    /// Get a copy of the current request headers
+    pub fn get_headers(&self) -> HashMap<String, String> {
+        let state = self.state.load();
+
+        state
+            .config
+            .headers
+            .iter()
+            .filter_map(|(key, value)| match value.to_str() {
+                Ok(value) => Some((key.as_str().to_string(), value.to_string())),
+                Err(_) => {
+                    debug_assert!(
+                        false,
+                        "Non-UTF-8 header value found for key {}",
+                        key.as_str()
+                    );
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Get the current endpoint
+    pub fn endpoint(&self) -> String {
+        let state = self.state.load();
+        state.config.endpoint.clone()
+    }
+
+    /// Encode a value as one path segment
+    ///
+    /// Every byte but letters, digits and `-_.!~*'()` is escaped, as
+    /// encodeURIComponent does, so a value fills exactly the segment it replaces.
+    pub(crate) fn encode_path(value: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut encoded = String::with_capacity(value.len());
+        for &byte in value.as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                encoded.push(byte as char);
+            } else {
+                encoded.push('%');
+                encoded.push(HEX[usize::from(byte >> 4)] as char);
+                encoded.push(HEX[usize::from(byte & 0x0F)] as char);
+            }
+        }
+        encoded
+    }
+
+    /// Join the endpoint and a request path that has no `.` or `..` segment
+    fn url(endpoint: &str, path: &str) -> Result<String> {
+        let route = path.split_once('?').map_or(path, |(route, _)| route);
+        if route
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(AppwriteError::new(
+                0,
+                "Path parameter cannot be \".\" or \"..\"",
+                None,
+                String::new(),
+            ));
+        }
+        Ok(format!("{endpoint}{path}"))
+    }
+
+    /// Serialize primitive parameter value to string
+    fn serialize_param_value(value: &Value) -> String {
+        match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => String::new(),
+            _ => value.to_string(),
+        }
+    }
+
+    /// Flatten parameters for GET query strings
+    /// Converts nested arrays/objects to bracket notation: key[0], key[subkey], etc.
+    fn flatten_query_params(params: &HashMap<String, Value>) -> Vec<(String, String)> {
+        let mut result = Vec::new();
+
+        for (key, value) in params {
+            match value {
+                Value::Array(arr) => {
+                    for item in arr {
+                        match item {
+                            Value::String(s) => result.push((format!("{}[]", key), s.clone())),
+                            Value::Number(n) => result.push((format!("{}[]", key), n.to_string())),
+                            Value::Bool(b) => result.push((format!("{}[]", key), b.to_string())),
+                            Value::Null => result.push((format!("{}[]", key), String::new())),
+                            _ => {
+                                result.push((
+                                    format!("{}[]", key),
+                                    serde_json::to_string(item).unwrap_or_default(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Value::Object(_) => {
+                    result.push((
+                        key.clone(),
+                        serde_json::to_string(value).unwrap_or_default(),
+                    ));
+                }
+                _ => {
+                    result.push((key.clone(), Self::serialize_param_value(value)));
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Flatten nested parameters for multipart form data
+    /// Converts nested arrays/objects to bracket notation: key[0], key[subkey], etc.
+    fn flatten_multipart_params(
+        params: &HashMap<String, Value>,
+        prefix: &str,
+    ) -> Vec<(String, String)> {
+        let mut result = Vec::new();
+
+        for (key, value) in params {
+            let final_key = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{}[{}]", prefix, key)
+            };
+
+            match value {
+                Value::Array(arr) => {
+                    for (i, item) in arr.iter().enumerate() {
+                        let array_key = format!("{}[{}]", final_key, i);
+                        if item.is_object() || item.is_array() {
+                            let mut nested = HashMap::new();
+                            nested.insert(String::new(), item.clone());
+                            let flattened = Self::flatten_multipart_params(&nested, &array_key);
+                            result.extend(flattened);
+                        } else {
+                            result.push((array_key, Self::serialize_param_value(item)));
+                        }
+                    }
+                }
+                Value::Object(obj) => {
+                    let mut nested_map = HashMap::new();
+                    for (nested_key, nested_value) in obj {
+                        nested_map.insert(nested_key.clone(), nested_value.clone());
+                    }
+                    let flattened = Self::flatten_multipart_params(&nested_map, &final_key);
+                    result.extend(flattened);
+                }
+                _ => {
+                    result.push((final_key, Self::serialize_param_value(value)));
+                }
+            }
+        }
+
+        result
+    }
+
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: Option<HashMap<String, Value>>,
+    ) -> Result<T> {
+        self.send(method, path, headers, params, ResponseFormat::Json)
+            .await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: Option<HashMap<String, Value>>,
+        format: ResponseFormat,
+    ) -> Result<T> {
+        let state = self.state.load_full();
+        let url = Self::url(&state.config.endpoint, path)?;
+        let is_multipart = method != Method::GET
+            && headers.as_ref().is_some_and(|headers| {
+                headers.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("content-type")
+                        && value.eq_ignore_ascii_case("multipart/form-data")
+                })
+            });
+        let mut request_builder;
+
+        if let Some(params) = params {
+            if method == Method::GET {
+                let mut url_with_params = Url::parse(&url).map_err(|e| {
+                    AppwriteError::new(0, format!("Invalid URL: {}", e), None, String::new())
+                })?;
+                {
+                    let mut query_pairs = url_with_params.query_pairs_mut();
+                    for (key, value) in Self::flatten_query_params(&params) {
+                        query_pairs.append_pair(&key, &value);
+                    }
+                }
+                request_builder = state.http.request(method.clone(), url_with_params);
+            } else {
+                request_builder = state.http.request(method.clone(), &url);
+                if is_multipart {
+                    let mut form = multipart::Form::new();
+                    for (key, value) in Self::flatten_multipart_params(&params, "") {
+                        form = form.text(key, value);
+                    }
+                    request_builder = request_builder.multipart(form);
+                } else {
+                    request_builder = request_builder.json(&params);
+                }
+            }
+        } else {
+            request_builder = state.http.request(method.clone(), &url);
+        }
+
+        let mut default_headers = state.config.headers.clone();
+        if is_multipart {
+            default_headers.remove("content-type");
+        }
+        request_builder = request_builder.headers(default_headers);
+
+        if let Some(custom_headers) = headers {
+            for (key, value) in custom_headers {
+                if !is_multipart || !key.eq_ignore_ascii_case("content-type") {
+                    request_builder = request_builder.header(key, value);
+                }
+            }
+        }
+
+        let response = request_builder.send().await?;
+        self.handle_response(response, format).await
+    }
+
+    /// Make an API call that returns a location/redirect URL (for webAuth endpoints)
+    pub async fn call_location(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: Option<HashMap<String, Value>>,
+    ) -> Result<String> {
+        let state = self.state.load_full();
+        let url = Self::url(&state.config.endpoint, path)?;
+
+        let mut request_builder = state.http_no_redirect.request(method.clone(), &url);
+
+        request_builder = request_builder.headers(state.config.headers.clone());
+
+        if let Some(ref custom_headers) = headers {
+            for (key, value) in custom_headers {
+                request_builder = request_builder.header(key, value);
+            }
+        }
+
+        if let Some(params) = params {
+            if method == Method::GET {
+                let mut url_with_params = Url::parse(&url).map_err(|e| {
+                    AppwriteError::new(0, format!("Invalid URL: {}", e), None, String::new())
+                })?;
+                {
+                    let mut query_pairs = url_with_params.query_pairs_mut();
+                    for (key, value) in Self::flatten_query_params(&params) {
+                        query_pairs.append_pair(&key, &value);
+                    }
+                }
+                request_builder = state.http_no_redirect.request(method, url_with_params);
+                request_builder = request_builder.headers(state.config.headers.clone());
+                if let Some(ref custom_headers) = headers {
+                    for (key, value) in custom_headers {
+                        request_builder = request_builder.header(key, value);
+                    }
+                }
+            } else {
+                request_builder = request_builder.json(&params);
+            }
+        }
+
+        let response = request_builder.send().await?;
+
+        let status = response.status();
+
+        if status.is_redirection() {
+            response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .ok_or_else(|| {
+                    AppwriteError::new(
+                        status.as_u16(),
+                        "Location header not found in redirect response",
+                        None,
+                        String::new(),
+                    )
+                })
+        } else {
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            let error_text = response.text().await?;
+
+            if content_type.starts_with("application/json") {
+                if let Ok(error_json) = serde_json::from_str::<Value>(&error_text) {
+                    let message = error_json
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown error");
+                    let error_type = error_json
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_string());
+                    return Err(AppwriteError::new(
+                        status.as_u16(),
+                        message,
+                        error_type,
+                        error_text,
+                    ));
+                }
+            }
+
+            Err(AppwriteError::new(
+                status.as_u16(),
+                error_text.clone(),
+                None,
+                error_text,
+            ))
+        }
+    }
+
+    /// Make an API call that returns raw bytes (for downloads/location endpoints)
+    pub async fn call_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: Option<HashMap<String, Value>>,
+    ) -> Result<Vec<u8>> {
+        let state = self.state.load_full();
+        let url = Self::url(&state.config.endpoint, path)?;
+        let mut request_builder;
+
+        if let Some(params) = params {
+            if method == Method::GET {
+                let mut url_with_params = Url::parse(&url).map_err(|e| {
+                    AppwriteError::new(0, format!("Invalid URL: {}", e), None, String::new())
+                })?;
+                {
+                    let mut query_pairs = url_with_params.query_pairs_mut();
+                    for (key, value) in Self::flatten_query_params(&params) {
+                        query_pairs.append_pair(&key, &value);
+                    }
+                }
+                request_builder = state.http.request(method.clone(), url_with_params);
+            } else {
+                request_builder = state.http.request(method.clone(), &url);
+                request_builder = request_builder.json(&params);
+            }
+        } else {
+            request_builder = state.http.request(method.clone(), &url);
+        }
+
+        request_builder = request_builder.headers(state.config.headers.clone());
+
+        if let Some(custom_headers) = headers {
+            for (key, value) in custom_headers {
+                request_builder = request_builder.header(key, value);
+            }
+        }
+
+        let response = request_builder.send().await?;
+        if let Some(error) = Self::redirect_error(&response) {
+            return Err(error);
+        }
+
+        let status = response.status();
+        if status.is_success() {
+            let bytes = response.bytes().await?;
+            Ok(bytes.to_vec())
+        } else {
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            let error_text = response.text().await?;
+
+            if content_type.starts_with("application/json") {
+                if let Ok(error_json) = serde_json::from_str::<Value>(&error_text) {
+                    let message = error_json
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown error");
+                    let error_type = error_json
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_string());
+                    return Err(AppwriteError::new(
+                        status.as_u16(),
+                        message,
+                        error_type,
+                        error_text,
+                    ));
+                }
+            }
+
+            Err(AppwriteError::new(
+                status.as_u16(),
+                error_text.clone(),
+                None,
+                error_text,
+            ))
+        }
+    }
+
+    /// Make an API call that returns a plain-text body as a UTF-8 string
+    pub async fn call_text(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: Option<HashMap<String, Value>>,
+    ) -> Result<String> {
+        self.send(method, path, headers, params, ResponseFormat::Text)
+            .await
+    }
+
+    /// Upload a file with POST
+    pub async fn file_upload<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+        upload_id: Option<String>,
+    ) -> Result<T> {
+        self.upload(
+            Method::POST,
+            path,
+            headers,
+            params,
+            param_name,
+            input_file,
+            upload_id,
+        )
+        .await
+    }
+
+    /// Upload a file with the endpoint's HTTP method
+    pub async fn upload<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+        upload_id: Option<String>,
+    ) -> Result<T> {
+        self.upload_with_progress(
+            method,
+            path,
+            headers,
+            params,
+            param_name,
+            input_file,
+            UploadOptions {
+                upload_id,
+                on_progress: None::<fn(UploadProgress)>,
+                max_concurrency: None,
+            },
+        )
+        .await
+    }
+
+    /// Upload a file in one request whatever the configured chunk size, for
+    /// endpoints that do not accept chunked uploads
+    pub async fn single_upload<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+    ) -> Result<T> {
+        let url = Self::url(&self.state.load().config.endpoint, path)?;
+
+        self.single_file_upload(
+            method,
+            &url,
+            headers,
+            params,
+            param_name,
+            &input_file,
+            ResponseFormat::Json,
+        )
+        .await
+    }
+
+    /// Upload a file with POST and return the plain-text response body
+    pub async fn file_upload_text(
+        &self,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+    ) -> Result<String> {
+        self.upload_text(Method::POST, path, headers, params, param_name, input_file)
+            .await
+    }
+
+    /// Upload a file with the endpoint's HTTP method and return the plain-text response body
+    pub async fn upload_text(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+    ) -> Result<String> {
+        let url = Self::url(&self.state.load().config.endpoint, path)?;
+
+        self.single_file_upload(
+            method,
+            &url,
+            headers,
+            params,
+            param_name,
+            &input_file,
+            ResponseFormat::Text,
+        )
+        .await
+    }
+
+    /// Upload a file with POST and a progress callback
+    pub async fn file_upload_with_progress<T: DeserializeOwned, F>(
+        &self,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+        options: UploadOptions<F>,
+    ) -> Result<T>
+    where
+        F: Fn(UploadProgress),
+    {
+        self.upload_with_progress(
+            Method::POST,
+            path,
+            headers,
+            params,
+            param_name,
+            input_file,
+            options,
+        )
+        .await
+    }
+
+    /// Upload a file with the endpoint's HTTP method and a progress callback
+    pub async fn upload_with_progress<T: DeserializeOwned, F>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: InputFile,
+        options: UploadOptions<F>,
+    ) -> Result<T>
+    where
+        F: Fn(UploadProgress),
+    {
+        let file_size = input_file.size().await?;
+        let chunk_size = {
+            let state = self.state.load();
+            state.config.chunk_size.max(1)
+        };
+
+        if file_size <= chunk_size as u64 {
+            let state = self.state.load_full();
+            let url = Self::url(&state.config.endpoint, path)?;
+
+            let result = self
+                .single_file_upload(
+                    method,
+                    &url,
+                    headers,
+                    params,
+                    param_name,
+                    &input_file,
+                    ResponseFormat::Json,
+                )
+                .await?;
+
+            if let Some(callback) = &options.on_progress {
+                callback(UploadProgress {
+                    bytes_uploaded: file_size,
+                    total_bytes: file_size,
+                    chunks_uploaded: 1,
+                    total_chunks: 1,
+                });
+            }
+
+            return Ok(result);
+        }
+
+        self.chunked_file_upload_with_progress(
+            method,
+            path,
+            headers,
+            params,
+            param_name,
+            &input_file,
+            options,
+        )
+        .await
+    }
+
+    async fn single_file_upload<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: &InputFile,
+        format: ResponseFormat,
+    ) -> Result<T> {
+        let state = self.state.load_full();
+        let mut form = multipart::Form::new();
+
+        let file_data = input_file.read_all().await?;
+        let file_size = file_data.len() as u64;
+        let mut file_part = multipart::Part::stream_with_length(file_data, file_size)
+            .file_name(input_file.filename().to_string());
+
+        if let Some(mime_type) = input_file.mime_type() {
+            file_part = file_part.mime_str(mime_type).map_err(|e| {
+                AppwriteError::new(0, format!("Invalid MIME type: {}", e), None, String::new())
+            })?;
+        }
+
+        form = form.part(param_name.to_string(), file_part);
+
+        let mut params_to_flatten = HashMap::new();
+        for (key, value) in params {
+            if key != param_name {
+                params_to_flatten.insert(key, value);
+            }
+        }
+
+        for (key, value_str) in Self::flatten_multipart_params(&params_to_flatten, "") {
+            form = form.text(key, value_str);
+        }
+
+        let mut request_builder = state
+            .http
+            .request(method, url)
+            .headers(state.config.headers.clone());
+
+        if let Some(custom_headers) = headers {
+            for (key, value) in custom_headers {
+                // Skip content-type for multipart - reqwest sets it automatically with boundary
+                if key.to_lowercase() != "content-type" {
+                    request_builder = request_builder.header(key, value);
+                }
+            }
+        }
+
+        let response = request_builder.multipart(form).send().await?;
+
+        self.handle_response(response, format).await
+    }
+
+    async fn chunked_file_upload_with_progress<T: DeserializeOwned, F>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: &InputFile,
+        options: UploadOptions<F>,
+    ) -> Result<T>
+    where
+        F: Fn(UploadProgress),
+    {
+        let file_size = input_file.size().await?;
+        let chunk_size = {
+            let state = self.state.load();
+            state.config.chunk_size.max(1)
+        };
+        let total_chunks = file_size.div_ceil(chunk_size as u64);
+        let mut current_upload_id = options.upload_id;
+        let mut start_chunk = 0u64;
+        let mut last_response = None;
+        if let Some(ref id) = current_upload_id {
+            let resume_path = format!("{}/{}", path, Self::encode_path(id));
+            if let Ok(response) = self
+                .call::<Value>(Method::GET, &resume_path, None, None)
+                .await
+            {
+                if let Some(chunks_uploaded) =
+                    response.get("chunksUploaded").and_then(|v| v.as_u64())
+                {
+                    start_chunk = chunks_uploaded;
+                }
+                last_response = Some(response.clone());
+            }
+        }
+
+        let mut next_chunk = start_chunk;
+        let mut uploaded_chunks = start_chunk;
+        let mut uploaded_bytes = (start_chunk * chunk_size as u64).min(file_size);
+        let mut completed_response = None;
+
+        let is_upload_complete = |response: &Value| -> bool {
+            let Some(chunks_uploaded) = response.get("chunksUploaded").and_then(|v| v.as_u64())
+            else {
+                return false;
+            };
+            let chunks_total = response
+                .get("chunksTotal")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(total_chunks);
+
+            chunks_uploaded >= chunks_total
+        };
+
+        if next_chunk == 0 {
+            let result = self
+                .upload_file_chunk(
+                    method.clone(),
+                    path,
+                    headers.clone(),
+                    params.clone(),
+                    param_name,
+                    input_file,
+                    current_upload_id.clone(),
+                    0,
+                    file_size,
+                    chunk_size,
+                )
+                .await?;
+
+            if let Some(id) = result.get("$id").and_then(|v| v.as_str()) {
+                current_upload_id = Some(id.to_string());
+            }
+
+            uploaded_chunks = 1;
+            uploaded_bytes = (chunk_size as u64).min(file_size);
+            last_response = Some(result.clone());
+            if is_upload_complete(&result) {
+                completed_response = Some(result.clone());
+            }
+
+            if let Some(ref callback) = options.on_progress {
+                callback(UploadProgress {
+                    bytes_uploaded: uploaded_bytes,
+                    total_bytes: file_size,
+                    chunks_uploaded: uploaded_chunks,
+                    total_chunks,
+                });
+            }
+
+            next_chunk = 1;
+        }
+
+        let max_concurrency = options.max_concurrency.unwrap_or(8).max(1);
+        let mut tasks = JoinSet::new();
+
+        while tasks.len() < max_concurrency && next_chunk < total_chunks {
+            let client = self.clone();
+            let method = method.clone();
+            let path = path.to_string();
+            let headers = headers.clone();
+            let params = params.clone();
+            let param_name = param_name.to_string();
+            let input_file = input_file.clone();
+            let upload_id = current_upload_id.clone();
+            let chunk_index = next_chunk;
+
+            tasks.spawn(async move {
+                let result = client
+                    .upload_file_chunk(
+                        method,
+                        &path,
+                        headers,
+                        params,
+                        &param_name,
+                        &input_file,
+                        upload_id,
+                        chunk_index,
+                        file_size,
+                        chunk_size,
+                    )
+                    .await?;
+
+                Ok::<_, AppwriteError>((chunk_index, result))
+            });
+            next_chunk += 1;
+        }
+
+        while let Some(joined) = tasks.join_next().await {
+            let (chunk_index, result) = joined.map_err(|e| {
+                AppwriteError::new(
+                    0,
+                    format!("Chunk upload task failed: {}", e),
+                    None,
+                    String::new(),
+                )
+            })??;
+
+            last_response = Some(result.clone());
+            if is_upload_complete(&result) {
+                completed_response = Some(result.clone());
+            }
+
+            uploaded_chunks += 1;
+            let chunk_start = chunk_index * chunk_size as u64;
+            let chunk_end = (chunk_start + chunk_size as u64).min(file_size);
+            uploaded_bytes += chunk_end - chunk_start;
+
+            if let Some(ref callback) = options.on_progress {
+                callback(UploadProgress {
+                    bytes_uploaded: uploaded_bytes.min(file_size),
+                    total_bytes: file_size,
+                    chunks_uploaded: uploaded_chunks,
+                    total_chunks,
+                });
+            }
+
+            while tasks.len() < max_concurrency && next_chunk < total_chunks {
+                let client = self.clone();
+                let method = method.clone();
+                let path = path.to_string();
+                let headers = headers.clone();
+                let params = params.clone();
+                let param_name = param_name.to_string();
+                let input_file = input_file.clone();
+                let upload_id = current_upload_id.clone();
+                let chunk_index = next_chunk;
+
+                tasks.spawn(async move {
+                    let result = client
+                        .upload_file_chunk(
+                            method,
+                            &path,
+                            headers,
+                            params,
+                            &param_name,
+                            &input_file,
+                            upload_id,
+                            chunk_index,
+                            file_size,
+                            chunk_size,
+                        )
+                        .await?;
+
+                    Ok::<_, AppwriteError>((chunk_index, result))
+                });
+                next_chunk += 1;
+            }
+        }
+
+        completed_response
+            .or(last_response)
+            .ok_or_else(|| AppwriteError::new(0, "No chunks uploaded", None, String::new()))
+            .and_then(|v| serde_json::from_value(v).map_err(Into::into))
+    }
+
+    async fn upload_file_chunk(
+        &self,
+        method: Method,
+        path: &str,
+        headers: Option<HashMap<String, String>>,
+        params: HashMap<String, Value>,
+        param_name: &str,
+        input_file: &InputFile,
+        upload_id: Option<String>,
+        chunk_index: u64,
+        file_size: u64,
+        chunk_size: usize,
+    ) -> Result<Value> {
+        let start = chunk_index * chunk_size as u64;
+        let mut reader = input_file.chunked_reader().await?;
+        reader.seek(start).await?;
+
+        let chunk_data = reader
+            .read_next(chunk_size)
+            .await?
+            .ok_or_else(|| AppwriteError::new(0, "Chunk data not found", None, String::new()))?;
+        let actual_chunk_size = chunk_data.len();
+
+        if actual_chunk_size == 0 {
+            return Err(AppwriteError::new(
+                0,
+                "Chunk data is empty",
+                None,
+                String::new(),
+            ));
+        }
+
+        let state = self.state.load_full();
+        let mut form = multipart::Form::new();
+        let mut file_part =
+            multipart::Part::stream_with_length(chunk_data, actual_chunk_size as u64)
+                .file_name(input_file.filename().to_string());
+
+        if let Some(mime_type) = input_file.mime_type() {
+            file_part = file_part.mime_str(mime_type).map_err(|e| {
+                AppwriteError::new(0, format!("Invalid MIME type: {}", e), None, String::new())
+            })?;
+        }
+
+        form = form.part(param_name.to_string(), file_part);
+
+        let mut params_to_flatten = HashMap::new();
+        for (key, value) in &params {
+            if key != param_name {
+                params_to_flatten.insert(key.clone(), value.clone());
+            }
+        }
+
+        for (key, value_str) in Self::flatten_multipart_params(&params_to_flatten, "") {
+            form = form.text(key, value_str);
+        }
+
+        let url = Self::url(&state.config.endpoint, path)?;
+        let mut request_builder = state
+            .http
+            .request(method, url)
+            .headers(state.config.headers.clone());
+
+        if let Some(custom_headers) = headers {
+            for (key, value) in custom_headers {
+                // Skip content-type for multipart - reqwest sets it automatically with boundary
+                if key.to_lowercase() != "content-type" {
+                    request_builder = request_builder.header(key, value);
+                }
+            }
+        }
+
+        if let Some(id) = upload_id {
+            request_builder = request_builder.header("x-appwrite-id", id);
+        }
+
+        let chunk_end = start + actual_chunk_size as u64 - 1;
+        let content_range = format!("bytes {}-{}/{}", start, chunk_end, file_size);
+        request_builder = request_builder.header("content-range", content_range);
+
+        let response = request_builder.multipart(form).send().await?;
+
+        self.handle_response(response, ResponseFormat::Json).await
+    }
+
+    /// The error for an API call answered with a redirect, which is reported,
+    /// not followed: it would carry the API key to wherever it points.
+    fn redirect_error(response: &Response) -> Option<AppwriteError> {
+        if !response.status().is_redirection() {
+            return None;
+        }
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+
+        Some(AppwriteError::new(
+            response.status().as_u16(),
+            format!("Redirect to {} not followed", location),
+            None,
+            String::new(),
+        ))
+    }
+
+    async fn handle_response<T: DeserializeOwned>(
+        &self,
+        response: Response,
+        format: ResponseFormat,
+    ) -> Result<T> {
+        if let Some(error) = Self::redirect_error(&response) {
+            return Err(error);
+        }
+
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let content_type = content_type.as_str();
+
+        if status.is_success() {
+            let bytes = response.bytes().await?;
+
+            if let ResponseFormat::Text = format {
+                let text = String::from_utf8(bytes.to_vec()).map_err(|e| {
+                    AppwriteError::new(
+                        0,
+                        format!("Invalid UTF-8 response: {}", e),
+                        None,
+                        String::from_utf8_lossy(e.as_bytes()).to_string(),
+                    )
+                })?;
+
+                return Ok(serde_json::from_value(Value::String(text))?);
+            }
+
+            if !content_type.is_empty()
+                && !content_type.starts_with("application/json")
+                && !bytes.is_empty()
+            {
+                return Err(AppwriteError::new(
+                    status.as_u16(),
+                    format!(
+                        "Expected JSON response but received content-type: {}",
+                        content_type
+                    ),
+                    None,
+                    String::from_utf8_lossy(&bytes).to_string(),
+                ));
+            }
+
+            Ok(if bytes.is_empty() {
+                serde_json::from_slice(b"null")?
+            } else {
+                serde_json::from_slice(&bytes)?
+            })
+        } else {
+            let error_text = response.text().await?;
+
+            if content_type.starts_with("application/json") {
+                if let Ok(error_json) = serde_json::from_str::<Value>(&error_text) {
+                    let message = error_json
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown error");
+                    let error_type = error_json
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_string());
+                    return Err(AppwriteError::new(
+                        status.as_u16(),
+                        message,
+                        error_type,
+                        error_text,
+                    ));
+                }
+            }
+
+            Err(AppwriteError::new(
+                status.as_u16(),
+                error_text.clone(),
+                None,
+                error_text,
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::Query;
+
+    #[test]
+    fn test_client_creation() {
+        let client = Client::new();
+        assert_eq!(client.endpoint(), "https://cloud.appwrite.io/v1");
+    }
+
+    #[test]
+    fn test_encode_path_fills_one_segment() {
+        assert_eq!(
+            Client::encode_path("../grant?special=id#x y%"),
+            "..%2Fgrant%3Fspecial%3Did%23x%20y%25"
+        );
+        assert_eq!(Client::encode_path("unique()"), "unique()");
+        assert_eq!(Client::encode_path("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn test_url_refuses_dot_segments() {
+        assert!(Client::url("https://example.com/v1", "/files/..").is_err());
+        assert!(Client::url("https://example.com/v1", "/files/.?project=x").is_err());
+        assert!(Client::url("https://example.com/v1", "/files/..%2Fx").is_ok());
+    }
+
+    #[test]
+    fn test_client_builder_pattern() {
+        let client = Client::new()
+            .set_endpoint("https://custom.example.com/v1")
+            .set_project("test-project")
+            .set_key("test-key");
+
+        assert_eq!(client.endpoint(), "https://custom.example.com/v1");
+    }
+
+    async fn mock_server() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn params() -> HashMap<String, Value> {
+        HashMap::from([
+            ("values".to_string(), serde_json::json!([["a", "b"]])),
+            (
+                "queries".to_string(),
+                serde_json::json!(Query::builder().limit(1)),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn json_body_keeps_nested_string_arrays() {
+        let server = mock_server().await;
+        let client = Client::new().set_endpoint(server.uri());
+        let headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+
+        let _: Value = client
+            .call(Method::POST, "/", Some(headers), Some(params()))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["values"], serde_json::json!([["a", "b"]]));
+        assert_eq!(
+            body["queries"],
+            serde_json::json!([Query::limit(1).to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn query_string_keeps_nested_string_arrays() {
+        let server = mock_server().await;
+        let client = Client::new().set_endpoint(server.uri());
+
+        let _: Value = client
+            .call(Method::GET, "/", None, Some(params()))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let pairs: Vec<(String, String)> = requests[0].url.query_pairs().into_owned().collect();
+        assert!(pairs.contains(&("values[]".to_string(), "[\"a\",\"b\"]".to_string())));
+        assert!(pairs.contains(&("queries[]".to_string(), Query::limit(1).to_string())));
+        assert_eq!(pairs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn json_response_floats_round_trip() {
+        let body = r#"{"stddev":14.176206959197513,"values":[1.9256223898445775,106878.80101488405],"variance":200.96486383540937}"#;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(body, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let client = Client::new().set_endpoint(server.uri());
+
+        let response: Value = client.call(Method::GET, "/", None, None).await.unwrap();
+
+        assert_eq!(response["stddev"].as_f64(), Some(14.176206959197513));
+        assert_eq!(response["values"][0].as_f64(), Some(1.9256223898445775));
+        assert_eq!(response["values"][1].as_f64(), Some(106878.80101488405));
+        assert_eq!(response["variance"].as_f64(), Some(200.96486383540937));
+        assert_eq!(serde_json::to_string(&response).unwrap(), body);
+    }
+}

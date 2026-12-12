@@ -1,0 +1,22 @@
+```rust
+use appwrite_console::Client;
+use appwrite_console::services::Organizations;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::new();
+    client.set_endpoint("https://<REGION>.cloud.appwrite.io/v1"); // Your API Endpoint
+    client.set_project("<YOUR_PROJECT_ID>"); // Your project ID
+
+    let organizations = Organizations::new(&client);
+
+    let result = organizations.get_addon_price(
+        "<ORGANIZATION_ID>",
+        appwrite_console::enums::AddonKey::Baa
+    ).await?;
+
+    let _ = result;
+
+    Ok(())
+}
+```
