@@ -4,9 +4,6 @@ Personal distribution by [ChiragAgg5k](https://github.com/ChiragAgg5k) for testi
 
 ![License](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)
 ![Version](https://img.shields.io/badge/api%20version-2.8.0-blue.svg)
-[![Crates.io](https://img.shields.io/crates/v/appwrite-console-unofficial.svg)](https://crates.io/crates/appwrite-console-unofficial)
-[![Documentation](https://docs.rs/appwrite-console-unofficial/badge.svg)](https://docs.rs/appwrite-console-unofficial)
-
 **This SDK targets Appwrite server version 2.8.x as shipped on Appwrite Cloud.** Self-hosted releases can lag behind Cloud — if you run an older self-hosted build, use a matching older SDK from [previous releases](https://github.com/ChiragAgg5k/sdk-for-console-rust/releases) when APIs differ.
 
 Appwrite is an open-source backend as a service server that abstracts and simplifies complex and repetitive development tasks behind a very simple to use REST API. Appwrite aims to help you develop your apps faster and in a more secure way. Use the Console Rust SDK to integrate your app with the Appwrite server to easily start interacting with all of Appwrite backend APIs and tools. For full API documentation and tutorials go to [https://appwrite.io/docs](https://appwrite.io/docs)
@@ -17,16 +14,11 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-appwrite-console-unofficial = "0.1.0"
+appwrite-console = { package = "appwrite-console-unofficial", git = "https://github.com/ChiragAgg5k/sdk-for-console-rust", rev = "81a3067a104fa51eefad8845616fb63880a9823b" }
 tokio = { version = "1.48", features = ["full"] }
 ```
 
-Or using `cargo add`:
-
-```bash
-cargo add appwrite-console-unofficial
-cargo add tokio --features full
-```
+The [v0.1.0 release](https://github.com/ChiragAgg5k/sdk-for-console-rust/releases/tag/v0.1.0) includes a verified Cargo archive and SHA-256 checksum.
 
 The SDK is async and runs on the [Tokio](https://tokio.rs) runtime.
 
