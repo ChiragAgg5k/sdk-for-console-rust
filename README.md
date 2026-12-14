@@ -14,7 +14,7 @@ Install [appwrite-console-unofficial](https://crates.io/crates/appwrite-console-
 
 ```toml
 [dependencies]
-appwrite-console = { package = "appwrite-console-unofficial", version = "0.1.0" }
+appwrite-console = { package = "appwrite-console-unofficial", version = "0.2.0" }
 tokio = { version = "1.48", features = ["full"] }
 ```
 

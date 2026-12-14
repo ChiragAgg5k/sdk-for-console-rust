@@ -101,7 +101,7 @@ impl Client {
         headers.insert(
             "user-agent",
             format!(
-                "AppwriteRustSDK/0.1.0 ({}; {})",
+                "AppwriteRustSDK/0.2.0 ({}; {})",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             )
@@ -111,7 +111,7 @@ impl Client {
         headers.insert("x-sdk-name", "Console Rust".parse().unwrap());
         headers.insert("x-sdk-platform", "console".parse().unwrap());
         headers.insert("x-sdk-language", "rust".parse().unwrap());
-        headers.insert("x-sdk-version", "0.1.0".parse().unwrap());
+        headers.insert("x-sdk-version", "0.2.0".parse().unwrap());
 
         let config = Config {
             endpoint: "https://cloud.appwrite.io/v1".to_string(),

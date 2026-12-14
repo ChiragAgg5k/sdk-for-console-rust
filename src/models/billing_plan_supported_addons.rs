@@ -26,6 +26,10 @@ pub struct BillingPlanSupportedAddons {
     #[serde(rename = "ssoOrg")]
     #[serde(default = "default_sso_org")]
     pub sso_org: bool,
+    /// Whether the plan supports the backup and recovery addon
+    #[serde(rename = "backup_recovery")]
+    #[serde(default = "default_backup_recovery")]
+    pub backup_recovery: bool,
     /// Whether the plan supports the LDAP addon (project-level)
     #[serde(rename = "ldap")]
     #[serde(default = "default_ldap")]
@@ -49,6 +53,10 @@ fn default_sso() -> bool {
 }
 
 fn default_sso_org() -> bool {
+    false
+}
+
+fn default_backup_recovery() -> bool {
     false
 }
 
@@ -82,6 +90,11 @@ impl BillingPlanSupportedAddons {
         &self.sso_org
     }
 
+    /// Get backup_recovery
+    pub fn backup_recovery(&self) -> &bool {
+        &self.backup_recovery
+    }
+
     /// Get ldap
     pub fn ldap(&self) -> &bool {
         &self.ldap
@@ -100,6 +113,7 @@ mod tests {
         let _ = _model.premium_geo_db_org();
         let _ = _model.sso();
         let _ = _model.sso_org();
+        let _ = _model.backup_recovery();
         let _ = _model.ldap();
     }
 
