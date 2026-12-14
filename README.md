@@ -18,7 +18,7 @@ appwrite-console = { package = "appwrite-console-unofficial", version = "0.2.0" 
 tokio = { version = "1.48", features = ["full"] }
 ```
 
-The [v0.1.0 release](https://github.com/ChiragAgg5k/sdk-for-console-rust/releases/tag/v0.1.0) includes a verified Cargo archive and SHA-256 checksum.
+The [v0.2.0 release](https://github.com/ChiragAgg5k/sdk-for-console-rust/releases/tag/v0.2.0) includes a verified Cargo archive and SHA-256 checksum.
 
 The SDK is async and runs on the [Tokio](https://tokio.rs) runtime.
 
